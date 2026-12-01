@@ -410,7 +410,8 @@ button.chip{ background:none; cursor:pointer; font-family:inherit; color:var(--i
    ========================================================= */
 
 /* ---------- ICONS (tiny inline svg set) ---------- */
-const APP_VERSION = '3.0';
+const APP_VERSION = '3.1';
+const APP_VER_NUM = parseFloat(APP_VERSION) || 0;
 const ICONS = {
   back: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>`,
   list: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/></svg>`,
@@ -634,38 +635,128 @@ function initFirebase(){
 function userDocRef(store, id){
   return fbDb.collection('users').doc(State.user.uid).collection(store).doc(id);
 }
+
+function dirtyGet(){ return lsGet('ipoledger_dirty', {}); }
+function markDirty(store,id,op){ const d=dirtyGet(); (d[store]=d[store]||{})[id]=op; lsSet('ipoledger_dirty', d); }      // "this change has not reached the cloud yet"
+function clearDirty(store,id){ const d=dirtyGet(); if(d[store] && (id in d[store])){ delete d[store][id]; if(!Object.keys(d[store]).length) delete d[store]; lsSet('ipoledger_dirty', d); } }
+function idbDeleteLocalOnly(store,id){ return new Promise((res,rej)=>{ const r=txStore(store,'readwrite').delete(id); r.onsuccess=()=>res(); r.onerror=rej; }); }
+async function cloudSet(store,obj){ await userDocRef(store,obj.id).set({ ...obj, _v: APP_VER_NUM }); }       // _v = the app version that wrote it
 async function cloudPut(store, obj){
-  if(!fbReady || !State.user) return; // not signed in — local-only, nothing to push
-  try{ await userDocRef(store, obj.id).set(obj); }
+  markDirty(store, obj.id, 'put');                                    // stays marked until the cloud confirms the write
+  if(!fbReady || !State.user || State.cloudReadOnly) return;          // signed out / paused: it will be pushed at the next sync
+  try{ await cloudSet(store, obj); clearDirty(store, obj.id); }
   catch(e){ console.error('Cloud sync (put) failed for', store, obj.id, e); }
 }
+
 async function cloudDelete(store, id){
-  if(!fbReady || !State.user) return;
-  try{ await userDocRef(store, id).delete(); }
+  markDirty(store, id, 'del');
+  if(!fbReady || !State.user || State.cloudReadOnly) return;
+  try{ await userDocRef(store, id).delete(); clearDirty(store, id); }
   catch(e){ console.error('Cloud sync (delete) failed for', store, id, e); }
 }
+async function readCloudSnapshot(uid){
+  const cloud = {}; let maxV = 0, cloudTotal = 0, localTotal = 0;
+  for(const store of SYNCABLE_STORES){
+    const snap = await fbDb.collection('users').doc(uid).collection(store).get();
+    cloud[store] = snap.docs.map(d=>d.data());
+    cloudTotal += cloud[store].length; cloud[store].forEach(d=>{ if((d._v||0)>maxV) maxV = d._v; });
+    localTotal += (await idbAll(store)).length;
+  }
+  return { cloud, maxV, cloudTotal, localTotal };
+}
+async function replaceLocalWithCloud(cloud){               // this device becomes an exact copy of the account
+  for(const store of SYNCABLE_STORES){ await idbClear(store); for(const doc of cloud[store]) await idbPutLocalOnly(store, doc); }
+  lsSet('ipoledger_dirty', {});
+}
+async function replaceCloudWithLocal(cloud, uid){          // the account becomes an exact copy of this device
+  for(const store of SYNCABLE_STORES){
+    for(const doc of cloud[store]) await userDocRef(store, doc.id).delete();
+    for(const doc of await idbAll(store)) await cloudSet(store, doc);
+  }
+  lsSet('ipoledger_dirty', {});
+}
+function askFirstSyncChoice(localTotal, cloudTotal){
+  return new Promise((resolve)=>{
+    openModal(`
+      <div class="modal">
+        <h3>Which data should win?</h3>
+        <p style="font-size:13px;color:var(--ink-dim);">Your account already has saved data (${cloudTotal} records) and this device has its own (${localTotal}). Mixing them can bring back old or deleted entries, so choose:</p>
+        <div style="display:grid;gap:8px;margin-top:10px;">
+          <button class="btn primary" data-fs="cloud">Use my account’s data (recommended)</button>
+          <button class="btn ghost" data-fs="merge">Combine both</button>
+          <button class="btn danger" data-fs="device">Keep this device’s data and replace the account’s</button>
+          <button class="btn ghost" data-fs="skip">Not now</button>
+        </div>
+      </div>`);
+    State._onModalClose = ()=>resolve('skip');
+    document.querySelectorAll('[data-fs]').forEach(b=>b.addEventListener('click',()=>{ State._onModalClose = null; closeModal(); resolve(b.dataset.fs); }));
+  });
+}
+async function useAccountDataOnThisDevice(){
+  if(!fbReady || !State.user){ toast('Sign in first'); return; }
+  if(!window.confirm('Replace everything on THIS device with your account’s saved data?\n\nAnything on this device that has not synced yet will be lost.')) return;
+  try{
+    const snap = await readCloudSnapshot(State.user.uid);
+    await replaceLocalWithCloud(snap.cloud); lsSet('ipoledger_syncuid', State.user.uid);
+    await loadAll(); toast('This device now matches your account'); render();
+  }catch(e){ console.error(e); toast('Could not reach your account — nothing was changed'); }
+}
+async function overwriteAccountWithThisDevice(){
+  if(!fbReady || !State.user){ toast('Sign in first'); return; }
+  if(State.cloudReadOnly){ toast('Update the app first — this device is older than your data'); return; }
+  if(!window.confirm('Replace your ACCOUNT’s saved data with what is on THIS device?\n\nOther devices will receive this copy. This cannot be undone.')) return;
+  try{
+    const snap = await readCloudSnapshot(State.user.uid);
+    await replaceCloudWithLocal(snap.cloud, State.user.uid); lsSet('ipoledger_syncuid', State.user.uid);
+    toast('Your account now matches this device'); render();
+  }catch(e){ console.error(e); toast('Could not reach your account — nothing was changed'); }
+}
+
 async function cloudPullAll(){
   if(!fbReady || !State.user) return;
   State.cloudSyncing = true; render();
   try{
-    for(const store of SYNCABLE_STORES){
-      const localDocs = await idbAll(store);
-      const localIds = new Set(localDocs.map(d=>d.id));
-      const snap = await fbDb.collection('users').doc(State.user.uid).collection(store).get();
-      const cloudDocs = snap.docs.map(d=>d.data());
-      const cloudIds = new Set(cloudDocs.map(d=>d.id));
-      // Pull: cloud data wins per-document (last writer across devices) for
-      // anything that exists in both places.
-      for(const doc of cloudDocs) await idbPutLocalOnly(store, doc);
-      // Push: anything that exists locally but not yet in the cloud — this
-      // is what makes "I already had local data before signing in" work,
-      // on this device's very first sign-in. After that first sync this
-      // loop finds nothing new and is a cheap no-op.
-      const localOnly = localDocs.filter(d=>!cloudIds.has(d.id));
-      for(const doc of localOnly) await cloudPut(store, doc);
+    const uid = State.user.uid;
+    const { cloud, maxV, cloudTotal, localTotal } = await readCloudSnapshot(uid);
+    // Version guard: if the account's data was written by a NEWER app than this one, don't write anything back.
+    State.outdated = maxV > APP_VER_NUM + 1e-9 ? { cloud: maxV } : null;
+    State.cloudReadOnly = !!State.outdated;
+    const firstSync = lsGet('ipoledger_syncuid','') !== uid;
+    let mode = 'merge';
+    if(firstSync && cloudTotal>0 && localTotal>0 && !State.cloudReadOnly){
+      State.cloudSyncing = false; render();
+      mode = await askFirstSyncChoice(localTotal, cloudTotal);
+      State.cloudSyncing = true; render();
+      if(mode==='skip'){ State.cloudSyncing = false; render(); return; }
     }
+    if(mode==='cloud'){ await replaceLocalWithCloud(cloud); }
+    else if(mode==='device'){ await replaceCloudWithLocal(cloud, uid); }
+    else {
+      // Normal sync. The old code pushed EVERY local-only record up, which brought back things deleted on another
+      // device. Now: a local-only record is pushed only if it was created/edited here and never reached the cloud
+      // ("dirty"), or on the very first sign-in. Otherwise it was deleted elsewhere, so it is removed here too.
+      const treatLocalOnlyAsNew = firstSync || (cloudTotal===0 && localTotal>0);     // empty account + data here: never wipe the device
+      const dirty = dirtyGet();
+      for(const store of SYNCABLE_STORES){
+        const localDocs = await idbAll(store), localById = new Map(localDocs.map(d=>[d.id,d]));
+        const cloudIds = new Set(cloud[store].map(d=>d.id)), ds = dirty[store] || {};
+        for(const doc of cloud[store]){
+          const op = ds[doc.id];
+          if(!State.cloudReadOnly && op==='del'){ await userDocRef(store, doc.id).delete(); clearDirty(store, doc.id); await idbDeleteLocalOnly(store, doc.id); continue; }   // you deleted it here, offline
+          if(!State.cloudReadOnly && op==='put' && localById.has(doc.id)){ await cloudSet(store, localById.get(doc.id)); clearDirty(store, doc.id); continue; }    // your newer edit made here, offline
+          await idbPutLocalOnly(store, doc);                                       // otherwise the account's copy wins
+        }
+        for(const doc of localDocs){
+          if(cloudIds.has(doc.id) || State.cloudReadOnly) continue;
+          if(treatLocalOnlyAsNew || ds[doc.id]==='put'){ await cloudSet(store, doc); clearDirty(store, doc.id); }
+          else { await idbDeleteLocalOnly(store, doc.id); }                         // deleted on another device — don't resurrect it
+        }
+        for(const id of Object.keys(ds)){ if(ds[id]==='del' && !cloudIds.has(id)) clearDirty(store, id); }
+      }
+    }
+    if(!State.cloudReadOnly) lsSet('ipoledger_syncuid', uid);
     await loadAll();
-    try{ await pruneOldIpos(); }catch(e){ console.warn('Old-IPO cleanup skipped', e); }   // also deletes them from the cloud copy
+    try{ if(!State.cloudReadOnly) await pruneOldIpos(); }catch(e){ console.warn('Old-IPO cleanup skipped', e); }
     State.lastCloudSync = { ok: true, at: new Date().toISOString() };
   }catch(e){
     console.error('Cloud pull failed', e);
@@ -682,26 +773,51 @@ function idbPutLocalOnly(store, obj){
     req.onerror = reject;
   });
 }
+
 async function signInWithGoogle(){
   if(!fbReady){ toast('Cloud sign-in is unavailable right now'); return; }
-  const provider = new firebase.auth.GoogleAuthProvider();
-  try{
-    if(isStandalone()){
-      // Installed home-screen apps (especially iOS) have a well-documented
-      // history of signInWithPopup silently never resolving — the popup
-      // opens as a window the standalone context can't get a result back
-      // from. Redirect is the safer choice specifically in this mode.
-      await fbAuth.signInWithRedirect(provider);
-      // Execution continues after the app reloads post-redirect; the
-      // result is picked up by getRedirectResult() in boot().
-    } else {
-      await fbAuth.signInWithPopup(provider);
-      // onAuthStateChanged below handles the rest (setting State.user, pulling data)
-    }
-  }catch(e){
-    console.error('Sign-in failed', e);
-    toast('Sign-in failed or was cancelled');
+  if(isStandalone()){ openStandaloneSignInModal(); return; }      // Google sign-in usually can't finish inside an installed app
+  try{ await fbAuth.signInWithPopup(new firebase.auth.GoogleAuthProvider()); }
+  catch(e){ console.error('Sign-in failed', e); toast('Sign-in failed or was cancelled'); }
+}
+function startBrowserSignIn(){
+  const url = location.origin + location.pathname + '?signin=1';
+  lsSet('ipoledger_signin_wait', Date.now());
+  if(/android/i.test(navigator.userAgent)){
+    location.href = `intent://${location.host}${location.pathname}?signin=1#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=${encodeURIComponent(url)};end`;
+  } else { window.open(url, '_blank'); }
+}
+function openStandaloneSignInModal(){
+  openModal(`
+    <div class="modal">
+      <h3>Sign in with Google</h3>
+      <p style="font-size:13px;color:var(--ink-dim);">Google sign-in often cannot finish inside an installed app. The reliable way is to sign in once with Chrome, then come straight back here — this app signs in by itself.</p>
+      <div style="display:grid;gap:8px;margin-top:10px;">
+        <button class="btn primary" id="si-browser">Sign in with Chrome</button>
+        <button class="btn ghost" id="si-here">Try here anyway</button>
+      </div>
+      <div class="set-sub" style="margin-top:8px;">No need to uninstall anything.</div>
+    </div>`);
+  document.getElementById('si-browser').addEventListener('click', ()=>{ closeModal(); startBrowserSignIn(); });
+  document.getElementById('si-here').addEventListener('click', async ()=>{
+    closeModal();
+    try{ await fbAuth.signInWithRedirect(new firebase.auth.GoogleAuthProvider()); }
+    catch(e){ console.error('Sign-in failed', e); toast('Sign-in failed — use “Sign in with Chrome”'); }
+  });
+}
+function injectBanners(){
+  const main = document.getElementById('main'); if(!main) return;
+  let html = '';
+  if(State.outdated) html += `<div class="card" style="border-color:var(--gold);padding:12px 14px;margin-bottom:12px;"><div class="set-label" style="color:var(--gold);">Update needed</div><div class="set-sub" style="margin:4px 0 8px;">Your account’s data was saved by a newer version of IPO Ledger than the one on this device. Syncing is paused so nothing gets overwritten or mixed up.</div><button class="btn sm primary" id="bn-update">Update now</button></div>`;
+  if(State.signinPage){
+    html += State.user
+      ? `<div class="card" style="border-color:var(--green);padding:14px;margin-bottom:12px;"><div class="set-label" style="color:var(--green);">✓ Signed in as ${esc(State.user.email||State.user.displayName||'you')}</div><div class="set-sub" style="margin-top:4px;">You can close this tab and open the IPO Ledger app — it will sign in by itself.</div></div>`
+      : `<div class="card" style="border-color:var(--seal);padding:14px;margin-bottom:12px;"><div class="set-label">Sign in to IPO Ledger</div><div class="set-sub" style="margin:4px 0 10px;">Then switch back to the installed app.</div><button class="btn primary" id="bn-signin">Continue with Google</button></div>`;
   }
+  if(!html) return;
+  main.insertAdjacentHTML('afterbegin', html);
+  const u = document.getElementById('bn-update'); if(u) u.addEventListener('click', reloadLatestVersion);
+  const si = document.getElementById('bn-signin'); if(si) si.addEventListener('click', signInWithGoogle);
 }
 async function signOutOfCloud(){
   if(!fbReady) return;
@@ -713,6 +829,7 @@ function setupAuthListener(){
   fbAuth.onAuthStateChanged(async (user)=>{
     if(user){
       State.user = { uid:user.uid, displayName:user.displayName, email:user.email, photoURL:user.photoURL };
+      if(State.signinPage) lsSet('ipoledger_signin_done', Date.now());          // tells the installed app to sign in too
       await cloudPullAll();
     } else {
       State.user = null;
@@ -1194,6 +1311,7 @@ function render(){
     settings: renderSettings,
   };
   (renderers[State.route]||renderDashboard)(main);
+  injectBanners();
 }
 
 /* ---------- BACKUP ---------- */
@@ -3976,6 +4094,14 @@ function renderSettings(main){
         <div><div class="set-label">Tag SME IPOs</div><div class="set-sub">Marks older IPOs with “SME” in the name as SME</div></div>
         <button class="btn sm ghost" id="s-fix-sme">Run</button>
       </div>
+      ${State.user ? `<div class="set-row">
+        <div><div class="set-label">Sync: use my account’s data here</div><div class="set-sub">Makes this device an exact copy of your account (fixes a device that looks wrong)</div></div>
+        <button class="btn sm ghost" id="s-use-cloud">Run</button>
+      </div>
+      <div class="set-row">
+        <div><div class="set-label">Sync: replace account with this device</div><div class="set-sub">Overwrites your account with what this device has</div></div>
+        <button class="btn sm ghost" id="s-use-device">Run</button>
+      </div>` : ''}
       <div class="set-row">
         <div><div class="set-label">Reset account balances</div><div class="set-sub">Type each account’s real balance today and start counting from there</div></div>
         <button class="btn sm ghost" id="s-reset-bal">Run</button>
@@ -4022,6 +4148,8 @@ function renderSettings(main){
   document.getElementById('s-earlier').addEventListener('click', ()=>openLedgerModal('earlier'));
   document.getElementById('s-backfill').addEventListener('click', ()=>openBackfillModal());
   document.getElementById('s-reset-bal').addEventListener('click', ()=>openResetBalancesModal());
+  const uc = document.getElementById('s-use-cloud'); if(uc) uc.addEventListener('click', useAccountDataOnThisDevice);
+  const ud = document.getElementById('s-use-device'); if(ud) ud.addEventListener('click', overwriteAccountWithThisDevice);
   document.getElementById('s-prune-ipos').addEventListener('click', async ()=>{ const n = await pruneOldIpos(); toast(n ? `Cleared ${n} old IPO${n>1?'s':''}` : 'Nothing old to clear'); });
   const settingsSignIn = document.getElementById('settings-signin-btn');
   if(settingsSignIn) settingsSignIn.addEventListener('click', signInWithGoogle);
@@ -4037,7 +4165,7 @@ function openDeleteDataModal(){
   openModal(`
     <div class="modal">
       <h3>Delete all my data</h3>
-      <p style="font-size:13px;color:var(--ink-dim);">Permanently deletes every bank, applicant, IPO, application, transfer and sale on this device${signed ? ` <b>and the copy saved in your account</b> — your other devices will be emptied too the next time they sync` : ''}. This can’t be undone. Export a backup first if you might want it.</p>
+      <p style="font-size:13px;color:var(--ink-dim);">Permanently deletes every bank, applicant, IPO, application, transfer and sale on this device${signed ? ` <b>and the copy saved in your account</b> — other devices signed in to this account keep their own copy until you delete there too` : ''}. This can’t be undone. Export a backup first if you might want it.</p>
       ${signed ? `<label style="display:flex;gap:8px;align-items:center;font-size:13px;margin:10px 0;"><input type="checkbox" id="del-auth" style="width:18px;height:18px;"> Also remove my Google sign-in record from this app</label>` : ''}
       <label class="field">Type DELETE to confirm<input type="text" id="del-confirm" autocapitalize="characters" autocomplete="off" placeholder="DELETE"></label>
       <div class="modal-actions">
@@ -4195,6 +4323,11 @@ window.addEventListener('appinstalled', ()=>{ deferredInstallPrompt = null; toas
   }catch(e){
     console.error('DB init failed', e);
   }
+  State.signinPage = !isStandalone() && /[?&]signin=1/.test(location.search);
+  const checkSignin = ()=>{ if(State.user || State.signinPage) return; const done = lsGet('ipoledger_signin_done',0), seen = lsGet('ipoledger_signin_seen',0); if(done>seen){ lsSet('ipoledger_signin_seen', done); location.reload(); } };
+  document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible') checkSignin(); });
+  window.addEventListener('focus', checkSignin);
+  window.addEventListener('storage', (e)=>{ if(e.key==='ipoledger_signin_done') checkSignin(); });
   initFirebase();
   setupAuthListener(); // if a session already exists, this pulls cloud data and re-renders
   if(fbReady){
