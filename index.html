@@ -2924,6 +2924,7 @@ async function syncLiveIpos(silent){
       if(existing) updated++; else { State.ipos.push(obj); added++; }
     }
     localStorage.setItem('ipo-feed-last-sync', new Date().toISOString());
+    localStorage.setItem('ipo-feed-synced-ver', APP_VERSION);
     localStorage.setItem('ipo-feed-updated-at', data.updatedAt||'');
     // Run the SME tagging and duplicate-merge housekeeping automatically
     // after every sync, so neither needs a manual tap. SME tagging always
@@ -4352,27 +4353,33 @@ window.addEventListener('appinstalled', ()=>{ deferredInstallPrompt = null; toas
   State.route = VALID_ROUTES.includes(initialRoute) ? initialRoute : 'dashboard';
   go(State.route, {replace:true});
   checkAndFireLocalNotifications();
-  autoSyncIfNeeded();
+  autoSyncIfNeeded(true);   // every app open pulls the latest feed
 })();
-// Auto-syncs the live IPO feed once per calendar day, the first time the app
-// is opened that day — no manual "Sync live IPOs" tap needed. Runs quietly
+// Auto-syncs the live IPO feed on every app open and refocus — no manual "Sync live IPOs" tap needed. Runs quietly
 // in the background; the same toast syncLiveIpos() already shows is the
 // only visible sign it happened. If it fails (offline, feed down), it just
 // tries again next time the app opens — no error shown, since a background
 // sync failing silently is better than interrupting whatever the user
 // actually opened the app to do.
-function autoSyncIfNeeded(){
+function autoSyncIfNeeded(force){
+  // Always pull the latest feed when the app is opened (force===true). When the
+  // app is merely brought back to the foreground, re-sync only if the last sync
+  // is over 5 minutes old, so quick app-switching doesn't hammer the feed.
+  // Silent: a toast shows only if something actually changed.
   try{
     const lastSync = localStorage.getItem('ipo-feed-last-sync');
-    const lastSyncDate = lastSync ? new Date(lastSync).toDateString() : null;
-    const today = new Date().toDateString();
-    if(lastSyncDate !== today){
-      syncLiveIpos(true).catch(()=>{ /* silent — will retry next app open */ });
+    const age = lastSync ? (Date.now() - new Date(lastSync).getTime()) : Infinity;
+    if(force===true || !(age < 5*60*1000)){
+      if(State._autoSyncing) return;
+      State._autoSyncing = true;
+      Promise.resolve(syncLiveIpos(true))
+        .catch(()=>{ /* silent — retries next open or refocus */ })
+        .finally(()=>{ State._autoSyncing = false; });
     }
   }catch(e){ /* localStorage unavailable or similar — skip silently */ }
 }
 document.addEventListener('visibilitychange', ()=>{
-  if(document.visibilityState==='visible') checkAndFireLocalNotifications();
+  if(document.visibilityState==='visible'){ checkAndFireLocalNotifications(); autoSyncIfNeeded(); }
 });
 </script>
 </body>
