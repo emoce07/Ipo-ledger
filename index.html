@@ -410,7 +410,7 @@ button.chip{ background:none; cursor:pointer; font-family:inherit; color:var(--i
    ========================================================= */
 
 /* ---------- ICONS (tiny inline svg set) ---------- */
-const APP_VERSION = '3.1';
+const APP_VERSION = '3.2';
 const APP_VER_NUM = parseFloat(APP_VERSION) || 0;
 const ICONS = {
   back: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>`,
@@ -1519,6 +1519,13 @@ function renderIpoStrip(list){
   if(list.length===0) return `<div class="empty-state"><div class="t">No IPOs open right now</div></div>`;
   return `<div class="grid cols-2">${list.map(ipo=>ipoCard(ipo)).join('')}</div>`;
 }
+function ipoDatesLine(ipo){                      // "Allotment 03 Nov · Listing 05 Nov (tentative)" — confirmed dates win; scraped ones are marked
+  const a = ipo.allotmentDate || ipo.allotmentDateTentative || '', l = ipo.listingDate || ipo.listingDateTentative || '';
+  const aT = !ipo.allotmentDate && !!ipo.allotmentDateTentative, lT = !ipo.listingDate && !!ipo.listingDateTentative;
+  if(!a && !l) return `<span style="color:var(--ink-faint);">Allotment &amp; listing dates not published yet</span>`;
+  const part = (label,d,t)=> d ? `${label} <b>${fmtDate(d)}</b>${t?'<span style="color:var(--gold);">~</span>':''}` : `${label} —`;
+  return `${part('Allotment',a,aT)} · ${part('Listing',l,lT)}${(aT||lT)?' <span style="color:var(--gold);">(tentative)</span>':''}`;
+}
 function ipoCard(ipo){
   const st = ipoStatus(ipo);
   const applied = ipoTotalApplied(ipo.id);
@@ -1527,6 +1534,7 @@ function ipoCard(ipo){
       <div style="min-width:0;">
         <div style="font-weight:600;font-size:14px;">${esc(ipo.name)}</div>
         <div style="font-size:11.5px;color:var(--ink-faint);margin-top:2px;">${fmtDate(ipo.openDate)} – ${fmtDate(ipo.closeDate)}</div>
+        <div style="font-size:11px;color:var(--ink-faint);margin-top:2px;">${ipoDatesLine(ipo)}</div>
       </div>
       <span class="badge ${st.key}">${st.label}</span>
     </div>
@@ -2933,6 +2941,8 @@ async function syncLiveIpos(silent){
     if(smeTagged>0) extras.push(`${smeTagged} tagged SME`);
     if(dupeResult.merged>0) extras.push(`${dupeResult.merged} duplicate(s) merged`);
     if(pruned>0) extras.push(`${pruned} old cleared`);
+    const noDates = State.ipos.filter(i=>['upcoming','open','closing','closed'].includes(ipoStatus(i).key) && !i.allotmentDate && !i.allotmentDateTentative).length;
+    if(noDates>0) extras.push(`${noDates} without allotment dates yet`);
     if(!silent || added>0 || updated>0 || extras.length>0){
       toast(`Synced: ${added} added, ${updated} updated${extras.length?' · '+extras.join(', '):''}`);
     }
@@ -3023,6 +3033,7 @@ function renderIpos(main){
           <div class="main" style="cursor:pointer;flex:1;" data-view-ipo="${ipo.id}">
             <div class="title">${esc(ipo.name)}</div>
             <div class="meta">${fmtDate(ipo.openDate)}–${fmtDate(ipo.closeDate)} · ${ipoApplications(ipo.id).length} applications${ipo.registrar?' · '+esc(ipo.registrar):''}</div>
+               ${ipoStatus(ipo).key!=='listed' ? `<div class="meta" style="font-size:11.5px;">${ipoDatesLine(ipo)}</div>` : ''}
             ${(gmpTrend(ipo)||gmpTag(ipo)||lotGainChip(ipo)) ? `<div style="margin-top:4px;display:flex;gap:4px 10px;align-items:center;flex-wrap:wrap;">${gmpTrend(ipo)}${lotGainChip(ipo)}${gmpTag(ipo)}</div>` : ''}
           </div>
           ${ipo.dataComplete===false ? `<span class="badge closing" title="Price or lot size missing from the feed">Needs info</span>` : ''}
