@@ -1792,28 +1792,35 @@ function renderApply(main){
 
 /* ---- Applications known only by application ID (someone else applied; no name / PAN / BO ID) ---- */
 function parseAppIds(text){
+  // Application IDs differ by broker: all digits (e.g. 2026120412345678) or letters+digits (e.g. GROWWccc0c766f82).
+  // Keep the letter case exactly as given; only reject things that clearly aren't an ID.
   const ids = [], bad = [], seen = new Set();
-  String(text||'').toUpperCase().split(/[\s,;]+/).forEach(raw=>{
-    const t = raw.replace(/[^A-Z0-9]/g,'');
+  String(text||'').split(/[\s,;]+/).forEach(raw=>{
+    const t = raw.replace(/[^A-Za-z0-9]/g,''), up = t.toUpperCase();
     if(!t) return;
-    if(t.length<8 || t.length>30 || (t.match(/[0-9]/g)||[]).length<6 || /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(t)){ bad.push(raw); return; }
-    if(!seen.has(t)){ seen.add(t); ids.push(t); }
+    if(t.length<8 || t.length>30 || !/[0-9]/.test(t) || /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(up)){ bad.push(raw); return; }
+    if(!seen.has(up)){ seen.add(up); ids.push(t); }
   });
   return { ids, bad };
 }
 function appIdsFromOcr(text){                     // pick application-ID-looking tokens out of raw photo text
   const toD = {O:'0',Q:'0',D:'0',I:'1',L:'1',S:'5',B:'8',Z:'2'};
   const out = [], seen = new Set();
-  String(text||'').toUpperCase().split(/[\s:#=]+/).forEach(tok=>{
+  String(text||'').split(/[\s:#=]+/).forEach(tok=>{
     if(!tok || /[-\/.,₹%@]/.test(tok)) return;                       // dates, times, amounts, e-mails
-    let t = tok.replace(/[^A-Z0-9]/g,'');
+    let t = tok.replace(/[^A-Za-z0-9]/g,''), up = t.toUpperCase();
     if(t.length<9 || t.length>30) return;
-    if(/^[0-9OQDILSBZ]+$/.test(t)){                                  // mostly digits: repair look-alike letters
-      if((t.match(/[0-9]/g)||[]).length / t.length < 0.6) return;
-      t = [...t].map(ch=>toD[ch]||ch).join('');
+    if(/^GROWW/.test(up) && t.length>=12){                           // Groww style: GROWW + a code of 0-9 / a-f
+      let tail = t.slice(5);
+      if(/^[0-9a-fA-FoOlLiI]+$/.test(tail)) tail = tail.replace(/[oO]/g,'0').replace(/[lLiI]/g,'1');   // fix look-alikes only when the rest fits that pattern
+      t = 'GROWW' + tail;
+    } else if(/^[0-9OQDILSBZ]+$/.test(up)){                          // mostly digits: repair look-alike letters
+      if((up.match(/[0-9]/g)||[]).length / up.length < 0.6) return;
+      t = [...up].map(ch=>toD[ch]||ch).join('');
     } else if((t.match(/[0-9]/g)||[]).length < 6) return;
-    if(/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(t)) return;                    // a PAN, not an application ID
-    if(!seen.has(t)){ seen.add(t); out.push(t); }
+    up = t.toUpperCase();
+    if(/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(up)) return;                   // a PAN, not an application ID
+    if(!seen.has(up)){ seen.add(up); out.push(t); }
   });
   return out;
 }
@@ -1863,12 +1870,13 @@ function openAppIdModal(ipo, minLots, onDone){
   });
   document.getElementById('aid-add').addEventListener('click',()=>{
     const { ids, bad } = parseAppIds(document.getElementById('aid-text').value);
-    if(!ids.length){ toast(bad.length ? 'That doesn’t look like an application ID (8+ characters, mostly digits)' : 'Enter at least one application ID'); return; }
-    const taken = new Set([ ...State.applications.filter(a=>a.ipoId===ipo.id && a.applicationNo).map(a=>a.applicationNo), ...(flow.anon||[]).map(p=>p.appNo) ]);
+    if(!ids.length){ toast(bad.length ? 'That doesn’t look like an application ID (8+ letters/digits, with at least one digit)' : 'Enter at least one application ID'); return; }
+    const taken = new Set([ ...State.applications.filter(a=>a.ipoId===ipo.id && a.applicationNo).map(a=>a.applicationNo), ...(flow.anon||[]).map(p=>p.appNo) ].map(x=>String(x).toUpperCase()));
     flow.anon = flow.anon || [];
     let added = 0, dup = 0;
     ids.forEach(id=>{
-      if(taken.has(id)){ dup++; return; }
+      if(taken.has(id.toUpperCase())){ dup++; return; }
+      taken.add(id.toUpperCase());
       const p = { id:'anon-'+uid(), appNo:id, name:'Unnamed …'+id.slice(-4), anon:true };
       flow.anon.push(p); flow.selected.set(p.id, minLots); added++;
     });
@@ -1885,7 +1893,7 @@ async function markSelectedApplied(ipo, bank, lotAmt){
   for(const [pid] of flow.selected){
     const p = (flow.anon||[]).find(x=>x.id===pid);
     if(!p) continue;
-    let real = State.applicants.find(a=>a.anon && a.appNo===p.appNo);
+    let real = State.applicants.find(a=>a.anon && String(a.appNo||'').toUpperCase()===String(p.appNo).toUpperCase());
     if(!real){
       real = { id: uid(), name: p.name, pan:'', boid:'', anon:true, appNo:p.appNo };
       await idbPut('applicants', real); State.applicants.push(real); newApplicants.push(real);
