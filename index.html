@@ -930,10 +930,10 @@ function groupBanks(){                           // keeps your order; accounts w
   State.banks.forEach(b=>{ const g=(b.group||'').trim(), k=g.toLowerCase(); if(!(k in map)){ map[k]={name:g,banks:[]}; order.push(k); } map[k].banks.push(b); });
   return order.map(k=>map[k]);
 }
-function allotmentId(applicant){
-  if(!applicant) return null;
-  if(applicant.pan) return { value:applicant.pan, label:'PAN' };
-  if(applicant.boid) return { value:applicant.boid, label:'BO ID' };
+function allotmentId(applicant, app){
+  if(applicant && applicant.pan) return { value:applicant.pan, label:'PAN' };
+  if(applicant && applicant.boid) return { value:applicant.boid, label:'BO ID' };
+  if(app && app.applicationNo) return { value:app.applicationNo, label:'Application no.' };   // people you only know by application ID
   return null;
 }
 function applicantById(id){ return State.applicants.find(a=>a.id===id); }
@@ -1588,7 +1588,7 @@ function renderApply(main){
         <div class="sub">${ipoStatus(i).label} · ${fmtDate(i.openDate)}–${fmtDate(i.closeDate)}</div>
       </div>`).join('')}</div>`;
     dropdown.querySelectorAll('[data-pick]').forEach(el=>el.addEventListener('click',()=>{
-      flow.ipoId = el.dataset.pick; flow.bankId=null; flow.selected=new Map(); flow.category='retail'; delete flow.split;
+      flow.ipoId = el.dataset.pick; flow.bankId=null; flow.selected=new Map(); flow.category='retail'; delete flow.split; flow.anon=[];
       closeDropdown();
       searchInput.value = ipoById(flow.ipoId).name;
       renderApplyDetails();
@@ -1713,14 +1713,14 @@ function renderApply(main){
             return `<div class="set-sub tabular" style="margin:0 0 6px;color:${(have>0 && !short)?'var(--ink-faint)':'var(--gold)'};">${esc(fn)}’s money in ${esc(bankLabel(bk))}: ${fmtMoney(have)}${short?` — needs ${fmtMoney(need_i)}; move ${fmtMoney(need_i-have)} there first (Banks → Move money)`:(have<=0?' — move some there first (Banks → Move money)':'')}</div>`; }).join(''); })()}` : ''}
       ${minLots>1?`<div style="font-size:12px;color:var(--gold);margin-bottom:8px;">This is an SME IPO — minimum ${minLots} lots per application.</div>`:''}
       <div class="card" style="padding:6px 12px;">
-        ${State.applicants.map(a=>{
+        ${[...State.applicants.filter(a=>!a.anon || flow.selected.has(a.id) || existingApps.some(e=>e.applicantId===a.id)), ...(flow.anon||[])].map(a=>{
           const existing = existingApps.find(e=>e.applicantId===a.id);
           const disabled = !!existing;
           const on = flow.selected.has(a.id);
           const lots = flow.selected.get(a.id) || minLots;
           return `<div class="check ${on?'on':''} ${disabled?'disabled':''}" data-applicant="${disabled?'':a.id}">
             <div class="box" data-tick="${a.id}" style="${disabled?'':'cursor:pointer;'}">${on||disabled?ICONS.check:''}</div>
-            <div class="name" data-tick="${a.id}" style="${disabled?'':'cursor:pointer;'}">${esc(a.name)}</div>
+            <div class="name" data-tick="${a.id}" style="${disabled?'':'cursor:pointer;'}">${esc(a.name)}${a.appNo?`<div style="font-size:11px;color:var(--ink-faint);font-weight:400;word-break:break-all;">ID ${esc(a.appNo)}</div>`:''}</div>
             ${existing ? `<span class="tag">✅ Applied — ${esc(bankById(existing.bankId)?.name||'')}</span>` : on ? `
               <div style="display:flex;align-items:center;gap:6px;" data-lotctrl="${a.id}">
                 <button class="iconbtn" data-lot-dec="${a.id}" style="border:1px solid var(--line);border-radius:6px;">−</button>
@@ -1731,6 +1731,7 @@ function renderApply(main){
           </div>`;
         }).join('')}
       </div>
+      <div style="margin:8px 0 0;"><button class="al-link" id="add-by-appno">＋ Add by application ID (no name / PAN)…</button></div>
       <div id="apply-summary"></div>
     `;
     applicantSlot.querySelectorAll('[data-fund]').forEach(b=>b.addEventListener('click',()=>{ flow.fundId=b.dataset.fund; delete flow.split; renderApplyDetails(); }));
@@ -1765,6 +1766,9 @@ function renderApply(main){
       renderApplyDetails();
     }));
 
+    const aidBtn = applicantSlot.querySelector('#add-by-appno');
+    if(aidBtn) aidBtn.addEventListener('click',()=>openAppIdModal(ipo, minLots, renderApplyDetails));
+
     const count = flow.selected.size;
     const totalLots = Array.from(flow.selected.values()).reduce((s,n)=>s+n,0);
     const estTotal = totalLots*lotAmt;
@@ -1786,12 +1790,115 @@ function renderApply(main){
   if(ipo) renderApplyDetails();
 }
 
+/* ---- Applications known only by application ID (someone else applied; no name / PAN / BO ID) ---- */
+function parseAppIds(text){
+  const ids = [], bad = [], seen = new Set();
+  String(text||'').toUpperCase().split(/[\s,;]+/).forEach(raw=>{
+    const t = raw.replace(/[^A-Z0-9]/g,'');
+    if(!t) return;
+    if(t.length<8 || t.length>30 || (t.match(/[0-9]/g)||[]).length<6 || /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(t)){ bad.push(raw); return; }
+    if(!seen.has(t)){ seen.add(t); ids.push(t); }
+  });
+  return { ids, bad };
+}
+function appIdsFromOcr(text){                     // pick application-ID-looking tokens out of raw photo text
+  const toD = {O:'0',Q:'0',D:'0',I:'1',L:'1',S:'5',B:'8',Z:'2'};
+  const out = [], seen = new Set();
+  String(text||'').toUpperCase().split(/[\s:#=]+/).forEach(tok=>{
+    if(!tok || /[-\/.,₹%@]/.test(tok)) return;                       // dates, times, amounts, e-mails
+    let t = tok.replace(/[^A-Z0-9]/g,'');
+    if(t.length<9 || t.length>30) return;
+    if(/^[0-9OQDILSBZ]+$/.test(t)){                                  // mostly digits: repair look-alike letters
+      if((t.match(/[0-9]/g)||[]).length / t.length < 0.6) return;
+      t = [...t].map(ch=>toD[ch]||ch).join('');
+    } else if((t.match(/[0-9]/g)||[]).length < 6) return;
+    if(/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(t)) return;                    // a PAN, not an application ID
+    if(!seen.has(t)){ seen.add(t); out.push(t); }
+  });
+  return out;
+}
+async function ocrAppIds(file, onProgress){
+  await loadScriptOnce('https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
+  const canvas = await imageToCanvas(file);
+  const worker = await Tesseract.createWorker('eng', 1, { logger: m=>{ if(onProgress && m.status) onProgress(m.status, m.progress); } });
+  try{
+    await worker.setParameters({ tessedit_char_whitelist:'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ', tessedit_pageseg_mode:'6', preserve_interword_spaces:'1' });
+    const r = await worker.recognize(canvas);
+    return r.data.text || '';
+  } finally { await worker.terminate(); }
+}
+function openAppIdModal(ipo, minLots, onDone){
+  const flow = State.applyFlow;
+  openModal(`
+    <div class="modal" id="aid-modal">
+      <h3 style="margin:0 0 4px;">Add by application ID</h3>
+      <div class="set-sub" style="margin-bottom:10px;">For lots someone else applied for you, when you only have the application ID. Paste one ID per line, or read them from a screenshot of the confirmation. They are saved as “Unnamed”, can be checked by application number, and are removed automatically if marked not allotted.</div>
+      <textarea id="aid-text" rows="5" placeholder="One application ID per line" style="width:100%;box-sizing:border-box;padding:10px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-family:inherit;font-size:13px;resize:vertical;outline:none;"></textarea>
+      <div style="display:flex;align-items:center;gap:8px;margin-top:8px;">
+        <button class="btn sm ghost" id="aid-photo">${ICONS.upload} Read from photo</button>
+        <input type="file" id="aid-file" accept="image/*" style="display:none;">
+      </div>
+      <div class="set-sub" id="aid-status" style="margin-top:6px;min-height:14px;"></div>
+      <div class="modal-actions">
+        <button class="btn ghost" data-close="1">Cancel</button>
+        <button class="btn primary" id="aid-add">Add</button>
+      </div>
+    </div>`);
+  document.getElementById('aid-photo').addEventListener('click',()=>document.getElementById('aid-file').click());
+  document.getElementById('aid-file').addEventListener('change', async (e)=>{
+    const f = e.target.files[0]; if(!f) return;
+    const status = document.getElementById('aid-status');
+    status.textContent = 'Reading photo… first time downloads the reader, can take a few seconds';
+    try{
+      const text = await ocrAppIds(f, (st,pr)=>{ status.textContent = 'Reading photo… '+(pr!=null?Math.round(pr*100)+'%':st); });
+      const found = appIdsFromOcr(text);
+      if(!found.length){ status.textContent=''; toast('No application ID found in this photo — type or paste it'); }
+      else {
+        const ta = document.getElementById('aid-text'), cur = ta.value.trim();
+        ta.value = (cur ? cur+'\n' : '') + found.join('\n');
+        status.textContent = `Found ${found.length} — compare each with the original and delete anything that isn’t an application ID.`;
+      }
+    }catch(err){ status.textContent=''; toast(err.message || 'Could not read this photo'); }
+    e.target.value = '';
+  });
+  document.getElementById('aid-add').addEventListener('click',()=>{
+    const { ids, bad } = parseAppIds(document.getElementById('aid-text').value);
+    if(!ids.length){ toast(bad.length ? 'That doesn’t look like an application ID (8+ characters, mostly digits)' : 'Enter at least one application ID'); return; }
+    const taken = new Set([ ...State.applications.filter(a=>a.ipoId===ipo.id && a.applicationNo).map(a=>a.applicationNo), ...(flow.anon||[]).map(p=>p.appNo) ]);
+    flow.anon = flow.anon || [];
+    let added = 0, dup = 0;
+    ids.forEach(id=>{
+      if(taken.has(id)){ dup++; return; }
+      const p = { id:'anon-'+uid(), appNo:id, name:'Unnamed …'+id.slice(-4), anon:true };
+      flow.anon.push(p); flow.selected.set(p.id, minLots); added++;
+    });
+    closeModal();
+    toast(`${added} added${dup?` · ${dup} already recorded`:''}${bad.length?` · ${bad.length} skipped`:''} — set lots, then Mark selected as applied`, { ms:6000 });
+    onDone();
+  });
+}
+
 async function markSelectedApplied(ipo, bank, lotAmt){
   const flow = State.applyFlow;
-  const entries = Array.from(flow.selected.entries()); // [applicantId, lots]
+  // People known only by application ID: create their (hidden) applicant record now, reusing one with the same ID
+  const anonMap = new Map(), newApplicants = [];
+  for(const [pid] of flow.selected){
+    const p = (flow.anon||[]).find(x=>x.id===pid);
+    if(!p) continue;
+    let real = State.applicants.find(a=>a.anon && a.appNo===p.appNo);
+    if(!real){
+      real = { id: uid(), name: p.name, pan:'', boid:'', anon:true, appNo:p.appNo };
+      await idbPut('applicants', real); State.applicants.push(real); newApplicants.push(real);
+    }
+    anonMap.set(pid, { id: real.id, appNo: p.appNo });
+  }
+  const entries = Array.from(flow.selected.entries()).map(([id,lots])=>{      // [applicantId, lots, applicationNo]
+    const m = anonMap.get(id);
+    return m ? [m.id, lots, m.appNo] : [id, lots, ''];
+  });
   let totalAmount = 0;
   const created = [];
-  for(const [applicantId, lots] of entries){
+  for(const [applicantId, lots, appNo] of entries){
     const amount = lots*lotAmt;
     totalAmount += amount;
     const app = {
@@ -1800,6 +1907,7 @@ async function markSelectedApplied(ipo, bank, lotAmt){
       allotmentStatus: 'pending', // pending | not_allotted | allotted
       allottedAmount: 0, refundedAmount: 0, refundDate: null,
     };
+    if(appNo) app.applicationNo = appNo;                                   // application ID from the bank / UPI confirmation
     if(flow.split && flow.split.length){                                   // paid by several funds: record each fund's part
       const parts = flow.split.map(pt=>({ fundId:pt.fundId, amount: Math.round(amount*pt.frac*100)/100 }));
       const rem = Math.round((amount - parts.reduce((t,x)=>t+x.amount,0))*100)/100;
@@ -1812,12 +1920,15 @@ async function markSelectedApplied(ipo, bank, lotAmt){
     created.push(app);
   }
   if(pickFundId(flow)) lsSet('ipoledger_lastfund', pickFundId(flow));
-  lsSet('ipoledger_lastapply', { bankId: bank.id, people: entries.map(([id,lots])=>({id, lots})) });
-  flow.selected = new Map(); delete flow.split;
+  lsSet('ipoledger_lastapply', { bankId: bank.id, people: entries.filter(([id,,no])=>!no).map(([id,lots])=>({id, lots})) });
+  flow.selected = new Map(); delete flow.split; flow.anon = [];
   toast(`✅ ${entries.length} marked applied — ${bankLabel(bank)}, ${fmtMoney(totalAmount)}`, { ms:7000, action:{ label:'Undo', fn: async ()=>{
     for(const a of created){ await idbDelete('applications', a.id); }
     const ids = new Set(created.map(a=>a.id));
     State.applications = State.applications.filter(x=>!ids.has(x.id));
+    for(const ap of newApplicants){ await idbDelete('applicants', ap.id); }                // drop the unnamed applicants this batch created
+    const gone = new Set(newApplicants.map(x=>x.id));
+    State.applicants = State.applicants.filter(x=>!gone.has(x.id));
     toast('Undone'); render();
   } } });
   render();
@@ -1851,7 +1962,7 @@ function renderApplications(main){
     return `<div class="list-item">
       <div class="main" style="cursor:pointer;flex:1;" data-open-ipo="${a.ipoId}">
         <div class="title">${esc(applicant?applicant.name:'Unknown')}</div>
-        <div class="meta tabular">${fmtDate(a.appliedDate)} · ${a.lots?a.lots+' lot'+(a.lots>1?'s':'')+' · ':''}${fmtMoney(a.amount)}${catTag(a)}</div>
+        <div class="meta tabular">${fmtDate(a.appliedDate)} · ${a.lots?a.lots+' lot'+(a.lots>1?'s':'')+' · ':''}${fmtMoney(a.amount)}${catTag(a)}${a.applicationNo?` · ID ${esc(a.applicationNo)}`:''}</div>
       </div>
       ${allotmentBadge(a)}
       <div class="actions">
@@ -2478,7 +2589,7 @@ function renderApplicants(main){
           return `<div class="list-item">
             <div class="main" style="cursor:pointer;flex:1;" data-view-applicant="${a.id}">
               <div class="title">${esc(a.name)}</div>
-              <div class="meta">${apps.length} application${apps.length!==1?'s':''} · ${a.pan&&a.boid?'PAN + BO ID':a.pan?'PAN':a.boid?'BO ID':'<span style="color:var(--rust);">no ID saved</span>'}</div>
+              <div class="meta">${apps.length} application${apps.length!==1?'s':''} · ${a.pan&&a.boid?'PAN + BO ID':a.pan?'PAN':a.boid?'BO ID':a.anon?'Application ID only'+(a.appNo?' · '+esc(a.appNo):''):'<span style="color:var(--rust);">no ID saved</span>'}</div>
             </div>
             <div class="actions">
               <button class="iconbtn" data-edit-applicant="${a.id}">${ICONS.edit}</button>
@@ -2525,6 +2636,7 @@ function openApplicantModal(applicant){
     obj.name = name;
     obj.pan = pan;
     obj.boid = document.getElementById('applicant-boid').value.replace(/\s+/g,'').toUpperCase();
+    if(obj.anon && (obj.pan || obj.boid || !/^Unnamed\b/.test(obj.name))) obj.anon = false;     // now identified: show it in the Apply list like everyone else
     await idbPut('applicants', obj);
     if(!isEdit) State.applicants.push(obj);
     closeModal(); toast(isEdit?'Applicant updated':'Applicant added'); render();
@@ -3802,11 +3914,11 @@ function openAllotmentModal(ipoId){
 
   const pendingRow = (a)=>{
     const applicant = applicantById(a.applicantId);
-    const idObj = allotmentId(applicant);
+    const idObj = allotmentId(applicant, a);
     return `<div class="al-row" data-swipe="${a.id}">
       <div class="al-main">
         <div class="al-name">${esc(applicant?applicant.name:'—')}${catTag(a)}</div>
-        <div class="al-meta tabular">${a.lots?a.lots+' lot'+(a.lots>1?'s':'')+' · ':''}${totalShares(a)?totalShares(a)+' sh · ':''}${fmtMoney(a.amount)}</div>
+        <div class="al-meta tabular">${a.lots?a.lots+' lot'+(a.lots>1?'s':'')+' · ':''}${totalShares(a)?totalShares(a)+' sh · ':''}${fmtMoney(a.amount)}${a.applicationNo?` · ID ${esc(a.applicationNo)}`:''}</div>
         <div class="al-links">
           <button class="al-link" data-edit-id="${a.id}" data-edit-mode="partial">Part allotted…</button>
           ${(a.lots||0)>1 ? `<button class="al-link" data-edit-id="${a.id}" data-edit-mode="split">Split</button>` : ''}
@@ -3917,11 +4029,11 @@ function openAllotmentModal(ipoId){
     el.querySelectorAll('[data-check-allotment]').forEach(btn=>btn.addEventListener('click', async ()=>{
       const app = State.applications.find(x=>x.id===btn.dataset.checkAllotment);
       const applicant = applicantById(app.applicantId);
-      const idObj = allotmentId(applicant);
+      const idObj = allotmentId(applicant, app);
       const knownUrl = ipo.registrarUrl || REGISTRAR_FALLBACK_URLS[ipo.registrar];
       if(!knownUrl){ openRegistrarUnknownModal(ipo, idObj); return; }
       if(idObj){
-        try{ await navigator.clipboard.writeText(idObj.value); toast(`${idObj.label} copied — paste it on the registrar page`); }
+        try{ await navigator.clipboard.writeText(idObj.value); toast(`${idObj.label} copied — paste it on the registrar page${idObj.label==='Application no.'?' (search by Application number)':''}`); }
         catch(e){ toast(`Opening registrar site — ${idObj.label}: ${idObj.value}`); }
       } else {
         toast('No PAN or BO ID saved for this applicant — add one in Applicants');
@@ -3960,6 +4072,7 @@ function openAllotmentModal(ipoId){
           app.allottedShares = n; app.allottedAmount = al; app.refundedAmount = r2(amt-al);
           app.refundDate = app.refundedAmount>0 ? (app.refundDate || todayStr()) : null;
           await idbPut('applications', app);
+          if(app.allotmentStatus==='not_allotted' && await removeUnnamedIfNotAllotted(app, prev)) return;
           editing = null; paint(); hook();
           undoToast(app, prev, `${nm(app)}: ${n} share${n===1?'':'s'} allotted`);
         });
@@ -4001,6 +4114,32 @@ function openAllotmentModal(ipoId){
     });
   }
 
+  // An application known only by its application ID ("Unnamed") belongs to one IPO and is single-use:
+  // once it is NOT allotted there is nothing left to track, so it is removed (Undo brings it back).
+  // Allotted ones are kept, because their shares still have to be tracked and sold.
+  async function removeUnnamedIfNotAllotted(app, prev){
+    const applicant = applicantById(app.applicantId);
+    if(!(applicant && applicant.anon && app.applicationNo && app.allotmentStatus==='not_allotted')) return false;
+    const bk = bankById(app.bankId);
+    if(bk && bk.baselineDate && (app.appliedDate||'') < bk.baselineDate) return false;     // balance was reset after applying: keep it so the refund still counts
+    const removedApp = { ...app };
+    await idbDelete('applications', app.id);
+    State.applications = State.applications.filter(x=>x.id!==app.id);
+    let removedApplicant = null;
+    if(!State.applications.some(x=>x.applicantId===applicant.id)){                            // nothing else uses this Unnamed person
+      removedApplicant = applicant;
+      await idbDelete('applicants', applicant.id);
+      State.applicants = State.applicants.filter(x=>x.id!==applicant.id);
+    }
+    editing = null; paint(); hook();
+    toast(`${applicant.name}: not allotted — removed`, { ms:6000, action:{ label:'Undo', fn: async ()=>{
+      if(removedApplicant){ await idbPut('applicants', removedApplicant); State.applicants.push(removedApplicant); }
+      Object.keys(prev).forEach(k=>{ if(prev[k]===undefined) delete removedApp[k]; else removedApp[k]=prev[k]; });
+      await idbPut('applications', removedApp); State.applications.push(removedApp);
+      paint(); hook();
+    } } });
+    return true;
+  }
   async function applyStatus(appId, status){
     const app = State.applications.find(x=>x.id===appId);
     if(!app) return;
@@ -4015,6 +4154,7 @@ function openAllotmentModal(ipoId){
       app.allottedAmount = 0; app.refundedAmount = 0; app.refundDate = null; delete app.allottedShares;
     }
     await idbPut('applications', app);
+    if(status==='not_allotted' && await removeUnnamedIfNotAllotted(app, prev)) return;
     editing = null;
     paint();      // redraw only the modal body: no animation, scroll position kept
     hook();       // refresh the page behind it once, on close
