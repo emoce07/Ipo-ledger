@@ -410,7 +410,7 @@ button.chip{ background:none; cursor:pointer; font-family:inherit; color:var(--i
    ========================================================= */
 
 /* ---------- ICONS (tiny inline svg set) ---------- */
-const APP_VERSION = '3.4';
+const APP_VERSION = '3.5';
 const APP_VER_NUM = parseFloat(APP_VERSION) || 0;
 const ICONS = {
   back: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>`,
@@ -1323,7 +1323,7 @@ function render(){
     settings: renderSettings,
   };
   (renderers[State.route]||renderDashboard)(main);
-  main.insertAdjacentHTML('beforeend', '<div style="text-align:center;font-size:11px;margin:12px 0;"><a href="https://www.ipoguru.in" target="_blank" rel="noopener" style="color:var(--ink-faint);">Data by IPO Guru</a></div>');
+  if(State.ipos.some(i=>i.gmpSource==='guru')) main.insertAdjacentHTML('beforeend', '<div style="text-align:center;font-size:11px;margin:12px 0;"><a href="https://www.ipoguru.in" target="_blank" rel="noopener" style="color:var(--ink-faint);">Data by IPO Guru</a></div>');
   injectBanners();
 }
 
@@ -3040,7 +3040,7 @@ async function syncLiveIpos(silent){
       obj.ipoSize = item.ipoSize || obj.ipoSize || '';
       obj.registrarUrl = item.registrarUrl || obj.registrarUrl || '';
       obj.notes = item.notes || obj.notes || '';
-      if('gmpAsOf' in item){ obj.gmpAsOf = item.gmpAsOf; obj.gmpPercent = null; obj.gmpPrice = null; }
+      if('gmpAsOf' in item){ obj.gmpAsOf = item.gmpAsOf; obj.gmpSource = item.gmpSource; obj.gmpPercent = null; obj.gmpPrice = null; }
       obj.gmpPercent = (item.gmpPercent!=null && item.gmpPercent!=='') ? Number(item.gmpPercent) : (obj.gmpPercent ?? null);
       obj.gmpPrice = (item.gmpPrice!=null && item.gmpPrice!=='') ? Number(item.gmpPrice) : (obj.gmpPrice ?? null);
       // Date-wise GMP history, as published by the feed — the feed is the
@@ -4299,7 +4299,7 @@ function renderSettings(main){
       </div>
     </details>
 
-    <div class="set-sub" style="text-align:center;margin:20px 8px 6px;line-height:1.5;">IPO Ledger v${APP_VERSION}<br>GMP data via IPO Guru · dates via IPOWatch and registrar sites<br>Information only — not investment advice. Always verify on official sources.<br><button class="al-link" id="s-reload" style="margin-top:8px;">Reload latest version</button></div>
+    <div class="set-sub" style="text-align:center;margin:20px 8px 6px;line-height:1.5;">IPO Ledger v${APP_VERSION}<br>Unofficial GMP data · dates via IPOWatch and registrar sites<br>Information only — not investment advice. Always verify on official sources.<br><button class="al-link" id="s-reload" style="margin-top:8px;">Reload latest version</button></div>
   `;
   const installBtn = document.getElementById('install-btn');
   if(installBtn) installBtn.addEventListener('click', async ()=>{
