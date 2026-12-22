@@ -410,7 +410,7 @@ button.chip{ background:none; cursor:pointer; font-family:inherit; color:var(--i
    ========================================================= */
 
 /* ---------- ICONS (tiny inline svg set) ---------- */
-const APP_VERSION = '3.2';
+const APP_VERSION = '3.4';
 const APP_VER_NUM = parseFloat(APP_VERSION) || 0;
 const ICONS = {
   back: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>`,
@@ -1295,7 +1295,19 @@ function renderShell(){
   if(signOutBtn) signOutBtn.addEventListener('click', signOutOfCloud);
 }
 
+// The feed often sends gmpPercent without gmpPrice, which left an old rupee
+// value behind. When % and price band are known, always derive rupees from them.
+function fixGmp(ipo){
+  // Hide a current GMP that is more than 2 days old (history stays).
+  if(ipo.gmpAsOf && Date.now() - Date.parse(ipo.gmpAsOf) > 3*86400000){ ipo.gmpPercent = null; ipo.gmpPrice = null; }
+  const max = Number(ipo.maxPrice)||0;
+  if(!max) return;
+  [ipo, ...(ipo.gmpHistory||[])].forEach(x=>{
+    if(x.gmpPercent!=null && x.gmpPercent!=='') x.gmpPrice = Math.round(max*Number(x.gmpPercent))/100;
+  });
+}
 function render(){
+  State.ipos.forEach(fixGmp);
   renderShell();
   const main = document.getElementById('main');
   const renderers = {
@@ -1311,6 +1323,7 @@ function render(){
     settings: renderSettings,
   };
   (renderers[State.route]||renderDashboard)(main);
+  main.insertAdjacentHTML('beforeend', '<div style="text-align:center;font-size:11px;margin:12px 0;"><a href="https://www.ipoguru.in" target="_blank" rel="noopener" style="color:var(--ink-faint);">Data by IPO Guru</a></div>');
   injectBanners();
 }
 
@@ -1627,7 +1640,7 @@ function renderApply(main){
           <div class="f"><span>Listing${ipo.listingDate?'':' (tentative)'}</span><b>${fmtDate(ipo.listingDate||ipo.listingDateTentative)}</b></div>
           <div class="f"><span>Lot size</span><b class="tabular">${ipo.lotSize?ipo.lotSize+' shares':'—'}</b></div>
           <div class="f"><span>Amount per lot</span><b class="tabular">${ipoLotAmount(ipo)?fmtMoney(ipoLotAmount(ipo)):'—'}</b></div>
-          ${(ipo.gmpPercent!=null || ipo.gmpPrice!=null) ? `<div class="f"><span>GMP</span><b class="tabular" style="color:${Number(ipo.gmpPercent)>0?'var(--green)':Number(ipo.gmpPercent)<0?'var(--rust)':'var(--ink)'};">${ipo.gmpPrice!=null?'₹'+ipo.gmpPrice:''}${ipo.gmpPercent!=null?' ('+(Number(ipo.gmpPercent)>0?'+':'')+ipo.gmpPercent+'%)':''}</b></div>` : ''}
+          ${(ipo.gmpPercent!=null || ipo.gmpPrice!=null) ? `<div class="f"><span>GMP${ipo.gmpAsOf?' · '+fmtDate(ipo.gmpAsOf):''}</span><b class="tabular" style="color:${Number(ipo.gmpPercent)>0?'var(--green)':Number(ipo.gmpPercent)<0?'var(--rust)':'var(--ink)'};">${ipo.gmpPrice!=null?'₹'+ipo.gmpPrice:''}${ipo.gmpPercent!=null?' ('+(Number(ipo.gmpPercent)>0?'+':'')+ipo.gmpPercent+'%)':''}</b></div>` : ''}
           ${lotGain(ipo)!=null ? `<div class="f"><span>Est. per lot</span><b class="tabular" style="color:${lotGain(ipo)>=0?'var(--green)':'var(--rust)'};">${lotGain(ipo)>=0?'+':'−'}${fmtMoney(Math.abs(lotGain(ipo)))}</b></div>` : ''}
           <div class="f"><span>Registrar</span><b>${ipo.registrar?esc(ipo.registrar):'Not set yet'}</b></div>
           ${ipo.ipoSize?`<div class="f"><span>IPO size</span><b>${esc(ipo.ipoSize)}</b></div>`:''}
@@ -3027,6 +3040,7 @@ async function syncLiveIpos(silent){
       obj.ipoSize = item.ipoSize || obj.ipoSize || '';
       obj.registrarUrl = item.registrarUrl || obj.registrarUrl || '';
       obj.notes = item.notes || obj.notes || '';
+      if('gmpAsOf' in item){ obj.gmpAsOf = item.gmpAsOf; obj.gmpPercent = null; obj.gmpPrice = null; }
       obj.gmpPercent = (item.gmpPercent!=null && item.gmpPercent!=='') ? Number(item.gmpPercent) : (obj.gmpPercent ?? null);
       obj.gmpPrice = (item.gmpPrice!=null && item.gmpPrice!=='') ? Number(item.gmpPrice) : (obj.gmpPrice ?? null);
       // Date-wise GMP history, as published by the feed — the feed is the
@@ -3040,6 +3054,7 @@ async function syncLiveIpos(silent){
       if(item.ipoType==='sme' || item.ipoType==='mainboard') obj.ipoType = item.ipoType;
       else if(!obj.ipoType) obj.ipoType = /\bsme\b/i.test(item.name) ? 'sme' : 'mainboard';
       obj.minLots = Number(item.minLots) || obj.minLots || 1;
+      fixGmp(obj);
       await idbPut('ipos', obj);
       if(existing) updated++; else { State.ipos.push(obj); added++; }
     }
@@ -4284,7 +4299,7 @@ function renderSettings(main){
       </div>
     </details>
 
-    <div class="set-sub" style="text-align:center;margin:20px 8px 6px;line-height:1.5;">IPO Ledger v${APP_VERSION}<br>GMP data via InvestorGain · dates via IPOWatch and registrar sites<br>Information only — not investment advice. Always verify on official sources.<br><button class="al-link" id="s-reload" style="margin-top:8px;">Reload latest version</button></div>
+    <div class="set-sub" style="text-align:center;margin:20px 8px 6px;line-height:1.5;">IPO Ledger v${APP_VERSION}<br>GMP data via IPO Guru · dates via IPOWatch and registrar sites<br>Information only — not investment advice. Always verify on official sources.<br><button class="al-link" id="s-reload" style="margin-top:8px;">Reload latest version</button></div>
   `;
   const installBtn = document.getElementById('install-btn');
   if(installBtn) installBtn.addEventListener('click', async ()=>{
