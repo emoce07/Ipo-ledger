@@ -410,7 +410,7 @@ button.chip{ background:none; cursor:pointer; font-family:inherit; color:var(--i
    ========================================================= */
 
 /* ---------- ICONS (tiny inline svg set) ---------- */
-const APP_VERSION = '3.5';
+const APP_VERSION = '3.6';
 const APP_VER_NUM = parseFloat(APP_VERSION) || 0;
 const ICONS = {
   back: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>`,
@@ -1323,6 +1323,7 @@ function render(){
     settings: renderSettings,
   };
   (renderers[State.route]||renderDashboard)(main);
+  if(State.ipos.some(i=>i.gmpSource==='alphave')) main.insertAdjacentHTML('beforeend', '<div style="text-align:center;font-size:11px;margin:12px 0;"><a href="https://www.alphave.in/ipo" target="_blank" rel="noopener" style="color:var(--ink-faint);">GMP: Alphave</a></div>');
   if(State.ipos.some(i=>i.gmpSource==='guru')) main.insertAdjacentHTML('beforeend', '<div style="text-align:center;font-size:11px;margin:12px 0;"><a href="https://www.ipoguru.in" target="_blank" rel="noopener" style="color:var(--ink-faint);">Data by IPO Guru</a></div>');
   injectBanners();
 }
